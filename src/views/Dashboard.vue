@@ -21,9 +21,10 @@
         </div>
         <div class="stat-value metric-number" style="color: #67c23a;">{{ busStore.runningBuses.length }}/{{ busStore.buses.length }}</div>
         <div class="stat-sub">
-          <span class="status-fault" v-if="busStore.delayedBuses.length > 0">
+          <span v-if="busStore.delayedBuses.length > 0" class="status-fault">
             晚点超5分钟: {{ busStore.delayedBuses.length }} 辆
           </span>
+          <span v-else class="status-normal">全部准点</span>
         </div>
       </el-card>
 
@@ -45,7 +46,10 @@
         </div>
         <div class="stat-value metric-number" style="color: #f56c6c;">{{ busStore.pendingOrders.length }}</div>
         <div class="stat-sub">
-          <span>信号灯故障需优先处理</span>
+          <span v-if="busStore.pendingApprovals.length > 0" class="status-congested" style="margin-left: 0;">
+            调班申请待批: {{ busStore.pendingApprovals.length }}
+          </span>
+          <span v-else>信号灯故障需优先处理</span>
         </div>
       </el-card>
     </div>
@@ -56,7 +60,7 @@
           <template #header>
             <div class="card-header">
               <span>24小时车流量趋势</span>
-              <el-tag type="info" size="small">实时</el-tag>
+              <el-tag type="info" size="small">实时数据 - {{ lastFlowCount }} 条记录</el-tag>
             </div>
           </template>
           <div ref="flowChartRef" class="chart-container"></div>
@@ -66,7 +70,7 @@
         <el-card class="chart-card">
           <template #header>
             <div class="card-header">
-              <span>路口状态分布</span>
+              <span>路口状态分布（实时）</span>
             </div>
           </template>
           <div ref="statusChartRef" class="chart-container"></div>
@@ -79,21 +83,34 @@
         <el-card class="alert-card">
           <template #header>
             <div class="card-header">
-              <span><el-icon><WarningFilled /></el-icon> 实时预警</span>
+              <span><el-icon><WarningFilled /></el-icon> 系统通知与预警</span>
+              <el-button size="small" text @click="markAllRead">全部标记已读</el-button>
             </div>
           </template>
-          <div v-if="alerts.length === 0" class="empty">
-            <el-empty description="暂无预警信息" :image-size="80" />
+          <div v-if="notificationStore.getRecent(10).length === 0" class="empty">
+            <el-empty description="暂无通知" :image-size="80" />
           </div>
           <div v-else class="alert-list">
-            <div v-for="alert in alerts" :key="alert.id" class="alert-item" :class="`alert-${alert.level}`">
-              <el-icon><component :is="alert.icon" /></el-icon>
+            <div
+              v-for="alert in notificationStore.getRecent(10)"
+              :key="alert.id"
+              class="alert-item"
+              :class="[`alert-${alert.level}`, { unread: !alert.read }]"
+            >
+              <el-icon class="alert-icon">
+                <component :is="getAlertIcon(alert)" />
+              </el-icon>
               <div class="alert-content">
-                <div class="alert-title">{{ alert.title }}</div>
+                <div class="alert-title">
+                  <el-tag size="small" :type="getCategoryTag(alert.category)" effect="plain">
+                    {{ getCategoryLabel(alert.category) }}
+                  </el-tag>
+                  <span class="title-text">{{ alert.title }}</span>
+                </div>
                 <div class="alert-desc">{{ alert.description }}</div>
-                <div class="alert-time">{{ alert.time }}</div>
+                <div class="alert-time">{{ formatTime(alert.timestamp) }}</div>
               </div>
-              <el-button size="small" type="primary" link @click="handleAlert(alert)">处理</el-button>
+              <el-button size="small" type="primary" link @click="handleAlert(alert)">查看</el-button>
             </div>
           </div>
         </el-card>
@@ -102,7 +119,7 @@
         <el-card>
           <template #header>
             <div class="card-header">
-              <span>公交线路运行状态</span>
+              <span>公交线路运行状态（实时）</span>
             </div>
           </template>
           <el-table :data="routeStatus" size="small" stripe>
@@ -123,6 +140,13 @@
             <el-table-column label="发车间隔(分)" width="110" align="center">
               <template #default="{ row }">{{ row.interval }}</template>
             </el-table-column>
+            <el-table-column label="状态" width="90" align="center">
+              <template #default="{ row }">
+                <el-tag v-if="row.avgDelay > 5" type="danger" size="small">晚点</el-tag>
+                <el-tag v-else-if="row.avgDelay > 2" type="warning" size="small">预警</el-tag>
+                <el-tag v-else type="success" size="small">正常</el-tag>
+              </template>
+            </el-table-column>
           </el-table>
         </el-card>
       </el-col>
@@ -136,12 +160,14 @@ import * as echarts from 'echarts'
 import dayjs from 'dayjs'
 import { useIntersectionStore } from '@/stores/intersection'
 import { useBusStore } from '@/stores/bus'
+import { useNotificationStore, type SystemNotification, type SystemNotificationCategory } from '@/stores/notification'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Connection, Van, PieChart, Tools, WarningFilled } from '@element-plus/icons-vue'
+import { Connection, Van, PieChart, Tools, WarningFilled, Warning, Timer, CircleCheckFilled } from '@element-plus/icons-vue'
 
 const intersectionStore = useIntersectionStore()
 const busStore = useBusStore()
+const notificationStore = useNotificationStore()
 const router = useRouter()
 
 const flowChartRef = ref<HTMLElement>()
@@ -149,60 +175,7 @@ const statusChartRef = ref<HTMLElement>()
 let flowChart: echarts.ECharts | null = null
 let statusChart: echarts.ECharts | null = null
 
-interface Alert {
-  id: string
-  level: 'warning' | 'danger' | 'info'
-  icon: string
-  title: string
-  description: string
-  time: string
-  target?: string
-  route?: string
-}
-
-const alerts = computed<Alert[]>(() => {
-  const list: Alert[] = []
-  const now = dayjs()
-
-  intersectionStore.intersections.filter(i => i.status === 'fault').forEach(it => {
-    list.push({
-      id: `f-${it.id}`,
-      level: 'danger',
-      icon: 'WarningFilled',
-      title: `信号灯故障 - ${it.name}`,
-      description: `${it.area} ${it.name} 信号灯出现故障，请立即派单维修。`,
-      time: now.format('HH:mm:ss'),
-      target: it.id
-    })
-  })
-
-  intersectionStore.intersections.filter(i => i.status === 'congested').forEach(it => {
-    list.push({
-      id: `c-${it.id}`,
-      level: 'warning',
-      icon: 'Warning',
-      title: `交通拥堵预警 - ${it.name}`,
-      description: `拥堵等级 ${it.congestionLevel}，系统已自动重新计算信号配时方案。`,
-      time: now.format('HH:mm:ss'),
-      target: it.id
-    })
-  })
-
-  busStore.delayedBuses.forEach(bus => {
-    const route = busStore.routes.find(r => r.id === bus.routeId)
-    list.push({
-      id: `b-${bus.id}`,
-      level: 'warning',
-      icon: 'Timer',
-      title: `公交晚点 - ${bus.plateNumber}`,
-      description: `${route?.routeNumber || ''} ${route?.routeName || ''} 晚点 ${bus.delayMinutes} 分钟，已调整后续发车间隔。`,
-      time: now.format('HH:mm:ss'),
-      route: bus.routeId
-    })
-  })
-
-  return list.slice(0, 6)
-})
+const lastFlowCount = computed(() => intersectionStore.trafficFlows.length)
 
 const routeStatus = computed(() => {
   return busStore.routes.map(route => {
@@ -246,37 +219,55 @@ function updateFlowChart() {
     return arr.length > 0 ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0
   })
 
+  const peakAreas = avg.map((v, i) => (i >= 7 && i <= 9) || (i >= 17 && i <= 19) ? v : null)
+
   flowChart.setOption({
-    tooltip: { trigger: 'axis' },
-    grid: { left: 40, right: 20, top: 20, bottom: 30 },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+    grid: { left: 45, right: 20, top: 30, bottom: 35 },
+    legend: { data: ['平均车流量', '高峰时段'], top: 0 },
     xAxis: { type: 'category', data: hours, axisLabel: { fontSize: 11 } },
-    yAxis: { type: 'value', name: '车次', axisLabel: { fontSize: 11 } },
-    series: [{
-      name: '平均车流量',
-      type: 'line',
-      smooth: true,
-      data: avg,
-      areaStyle: { opacity: 0.3, color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-        { offset: 0, color: '#409eff' },
-        { offset: 1, color: '#409eff20' }
-      ])},
-      lineStyle: { color: '#409eff', width: 2 },
-      itemStyle: { color: '#409eff' }
-    }]
+    yAxis: { type: 'value', name: '车次/小时', axisLabel: { fontSize: 11 } },
+    series: [
+      {
+        name: '平均车流量',
+        type: 'line',
+        smooth: true,
+        data: avg,
+        areaStyle: {
+          opacity: 0.3,
+          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+            { offset: 0, color: '#409eff' },
+            { offset: 1, color: '#409eff20' }
+          ])
+        },
+        lineStyle: { color: '#409eff', width: 2 },
+        itemStyle: { color: '#409eff' }
+      },
+      {
+        name: '高峰时段',
+        type: 'line',
+        smooth: true,
+        data: peakAreas,
+        lineStyle: { color: '#e6a23c', width: 3, type: 'dashed' },
+        itemStyle: { color: '#e6a23c' },
+        symbolSize: 8
+      }
+    ]
   })
 }
 
 function updateStatusChart() {
   if (!statusChart) return
   statusChart.setOption({
-    tooltip: { trigger: 'item' },
-    legend: { bottom: 0 },
+    tooltip: { trigger: 'item', formatter: '{b}: {c}个 ({d}%)' },
+    legend: { bottom: 0, orient: 'horizontal' },
     series: [{
       type: 'pie',
-      radius: ['45%', '70%'],
+      radius: ['45%', '72%'],
       center: ['50%', '45%'],
       avoidLabelOverlap: true,
-      label: { show: true, formatter: '{b}\n{c}个' },
+      label: { show: true, formatter: '{b}\n{c}个', fontSize: 12 },
+      labelLine: { length: 8, length2: 6 },
       data: [
         { value: intersectionStore.normalCount, name: '正常', itemStyle: { color: '#67c23a' } },
         { value: intersectionStore.congestedCount, name: '拥堵', itemStyle: { color: '#e6a23c' } },
@@ -286,15 +277,59 @@ function updateStatusChart() {
   })
 }
 
-function handleAlert(alert: Alert) {
-  if (alert.level === 'danger') {
-    router.push('/workorders')
-  } else if (alert.target) {
-    router.push('/signal-timing')
-  } else {
-    router.push('/scheduling')
+function getAlertIcon(alert: SystemNotification) {
+  switch (alert.category) {
+    case 'signal_timing': return Timer
+    case 'bus_delay': return Warning
+    case 'congestion': return Warning
+    case 'signal_fault': return WarningFilled
+    case 'schedule': return CircleCheckFilled
+    default: return CircleCheckFilled
   }
-  ElMessage.info('已跳转到相关处理页面')
+}
+
+function getCategoryLabel(cat: SystemNotificationCategory): string {
+  return {
+    signal_timing: '信号配时',
+    bus_delay: '公交晚点',
+    congestion: '交通拥堵',
+    signal_fault: '信号故障',
+    schedule: '调度排班',
+    system: '系统'
+  }[cat] || cat
+}
+
+function getCategoryTag(cat: SystemNotificationCategory): 'danger' | 'warning' | 'success' | 'info' {
+  return {
+    signal_timing: 'warning',
+    bus_delay: 'warning',
+    congestion: 'warning',
+    signal_fault: 'danger',
+    schedule: 'success',
+    system: 'info'
+  }[cat] || 'info'
+}
+
+function handleAlert(alert: SystemNotification) {
+  if (alert.category === 'signal_fault') {
+    router.push('/workorders')
+  } else if (alert.category === 'signal_timing' || alert.category === 'congestion') {
+    router.push('/signal-timing')
+  } else if (alert.category === 'bus_delay' || alert.category === 'schedule') {
+    router.push('/scheduling')
+  } else {
+    router.push('/map')
+  }
+  ElMessage.info(`已跳转到: ${alert.title}`)
+}
+
+function markAllRead() {
+  notificationStore.markAllRead()
+  ElMessage.success('已标记全部已读')
+}
+
+function formatTime(t: string) {
+  return dayjs(t).format('MM-DD HH:mm:ss')
 }
 
 onMounted(async () => {
@@ -306,10 +341,14 @@ onMounted(async () => {
   })
 })
 
-watch(() => [intersectionStore.intersections, intersectionStore.trafficFlows], () => {
-  updateFlowChart()
-  updateStatusChart()
-}, { deep: true })
+watch(
+  () => [intersectionStore.intersections, intersectionStore.trafficFlows, busStore.buses, notificationStore.notifications],
+  () => {
+    updateFlowChart()
+    updateStatusChart()
+  },
+  { deep: true }
+)
 </script>
 
 <style scoped lang="scss">
@@ -365,7 +404,7 @@ watch(() => [intersectionStore.intersections, intersectionStore.trafficFlows], (
   .bottom-row {
     .alert-card {
       .alert-list {
-        max-height: 320px;
+        max-height: 380px;
         overflow-y: auto;
       }
       .alert-item {
@@ -375,45 +414,72 @@ watch(() => [intersectionStore.intersections, intersectionStore.trafficFlows], (
         padding: 12px;
         border-radius: 6px;
         margin-bottom: 8px;
+        position: relative;
+        transition: all 0.2s;
+
+        &.unread::before {
+          content: '';
+          position: absolute;
+          left: 0;
+          top: 12px;
+          bottom: 12px;
+          width: 3px;
+          background: #409eff;
+          border-radius: 2px;
+        }
 
         &.alert-danger {
           background: #fef0f0;
-          border-left: 3px solid #f56c6c;
-          .el-icon { color: #f56c6c; }
+          .alert-icon { color: #f56c6c; }
         }
         &.alert-warning {
           background: #fdf6ec;
-          border-left: 3px solid #e6a23c;
-          .el-icon { color: #e6a23c; }
+          .alert-icon { color: #e6a23c; }
+        }
+        &.alert-success {
+          background: #f0f9eb;
+          .alert-icon { color: #67c23a; }
         }
         &.alert-info {
           background: #ecf5ff;
-          border-left: 3px solid #409eff;
-          .el-icon { color: #409eff; }
+          .alert-icon { color: #409eff; }
         }
 
-        .el-icon {
-          font-size: 20px;
+        .alert-icon {
+          font-size: 22px;
           margin-top: 2px;
+          flex-shrink: 0;
         }
 
         .alert-content {
           flex: 1;
+          min-width: 0;
           .alert-title {
+            display: flex;
+            align-items: center;
+            gap: 6px;
             font-weight: 600;
             font-size: 14px;
             color: #303133;
-            margin-bottom: 2px;
+            margin-bottom: 4px;
+
+            .title-text {
+              flex: 1;
+              white-space: nowrap;
+              overflow: hidden;
+              text-overflow: ellipsis;
+            }
           }
           .alert-desc {
             font-size: 12px;
             color: #606266;
-            line-height: 1.5;
+            line-height: 1.6;
           }
           .alert-time {
             font-size: 11px;
             color: #909399;
             margin-top: 4px;
+            font-family: monospace;
           }
         }
       }
@@ -423,5 +489,9 @@ watch(() => [intersectionStore.intersections, intersectionStore.trafficFlows], (
       }
     }
   }
+}
+
+.metric-number {
+  font-family: 'SF Mono', Consolas, Monaco, monospace;
 }
 </style>

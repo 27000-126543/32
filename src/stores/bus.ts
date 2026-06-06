@@ -3,7 +3,8 @@ import { ref, computed } from 'vue'
 import type { BusRoute, Bus, Driver, ScheduleTask, ChargingPile, WorkOrder } from '@/types'
 import { readData, writeData } from '@/utils/storage'
 import { v4 as uuidv4 } from 'uuid'
-import { generateDailySchedule } from '@/algorithms/busSchedule'
+import { generateDailySchedule, adjustScheduleForDelay } from '@/algorithms/busSchedule'
+import { useNotificationStore } from './notification'
 
 const MOCK_ROUTES: BusRoute[] = [
   {
@@ -65,24 +66,38 @@ export const useBusStore = defineStore('bus', () => {
   const workOrders = ref<WorkOrder[]>([])
 
   async function loadData() {
-    routes.value = await readData('routes', MOCK_ROUTES)
-    buses.value = await readData('buses', MOCK_BUSES)
-    drivers.value = await readData('drivers', MOCK_DRIVERS)
-    schedules.value = await readData('schedules', [])
-    chargingPiles.value = await readData('chargingPiles', MOCK_PILES)
-    workOrders.value = await readData('workOrders', [])
+    routes.value = await readData<BusRoute[]>('routes', MOCK_ROUTES)
+    buses.value = await readData<Bus[]>('buses', MOCK_BUSES)
+    drivers.value = await readData<Driver[]>('drivers', MOCK_DRIVERS)
+    schedules.value = await readData<ScheduleTask[]>('schedules', [])
+    chargingPiles.value = await readData<ChargingPile[]>('chargingPiles', MOCK_PILES)
+    workOrders.value = await readData<WorkOrder[]>('workOrders', [])
+
+    if (routes.value.length === 0) {
+      routes.value = MOCK_ROUTES
+    }
+    if (buses.value.length === 0) {
+      buses.value = MOCK_BUSES
+    }
+    if (drivers.value.length === 0) {
+      drivers.value = MOCK_DRIVERS
+    }
+    if (chargingPiles.value.length === 0) {
+      chargingPiles.value = MOCK_PILES
+    }
     if (schedules.value.length === 0) {
       generateDailyScheduleData()
     }
+    await saveData()
   }
 
   async function saveData() {
-    await writeData('routes', routes.value)
-    await writeData('buses', buses.value)
-    await writeData('drivers', drivers.value)
-    await writeData('schedules', schedules.value)
-    await writeData('chargingPiles', chargingPiles.value)
-    await writeData('workOrders', workOrders.value)
+    await writeData('routes', JSON.parse(JSON.stringify(routes.value)))
+    await writeData('buses', JSON.parse(JSON.stringify(buses.value)))
+    await writeData('drivers', JSON.parse(JSON.stringify(drivers.value)))
+    await writeData('schedules', JSON.parse(JSON.stringify(schedules.value)))
+    await writeData('chargingPiles', JSON.parse(JSON.stringify(chargingPiles.value)))
+    await writeData('workOrders', JSON.parse(JSON.stringify(workOrders.value)))
   }
 
   function generateDailyScheduleData() {
@@ -93,6 +108,9 @@ export const useBusStore = defineStore('bus', () => {
     }
     schedules.value = tasks
     saveData()
+
+    const notifStore = useNotificationStore()
+    notifStore.push('success', 'schedule', '排班已生成', `共生成 ${tasks.length} 条发车任务，等待司机确认。`)
   }
 
   function addRoute(data: Omit<BusRoute, 'id'>) {
@@ -152,28 +170,51 @@ export const useBusStore = defineStore('bus', () => {
 
   function confirmSchedule(taskId: string) {
     const task = schedules.value.find(s => s.id === taskId)
+    const notifStore = useNotificationStore()
     if (task) {
+      const driver = drivers.value.find(d => d.id === task.driverId)
+      const route = routes.value.find(r => r.id === task.routeId)
+      const bus = buses.value.find(b => b.id === task.busId)
       task.confirmed = true
       task.status = 'confirmed'
       saveData()
+      notifStore.push('success', 'schedule', '司机已确认排班',
+        `${driver?.name || '司机'} 已确认 ${route?.routeNumber || ''} ${task.departureTime} 发车任务（车辆:${bus?.plateNumber || ''}）`,
+        { targetId: taskId })
     }
   }
 
   function requestAdjustment(taskId: string, reason: string) {
     const task = schedules.value.find(s => s.id === taskId)
+    const notifStore = useNotificationStore()
     if (task) {
+      const driver = drivers.value.find(d => d.id === task.driverId)
+      const route = routes.value.find(r => r.id === task.routeId)
       task.status = 'adjustment_requested'
       task.adjustmentReason = reason
       saveData()
+      notifStore.push('warning', 'schedule', '司机申请调班',
+        `${driver?.name || '司机'} 申请调整 ${route?.routeNumber || ''} ${task.departureTime} 班次，原因: ${reason}，等待调度主管审批。`,
+        { targetId: taskId })
     }
   }
 
   function approveAdjustment(taskId: string, approve: boolean) {
     const task = schedules.value.find(s => s.id === taskId)
+    const notifStore = useNotificationStore()
     if (task) {
+      const driver = drivers.value.find(d => d.id === task.driverId)
+      const route = routes.value.find(r => r.id === task.routeId)
       task.approved = approve
       task.status = approve ? 'pending' : 'confirmed'
       saveData()
+      notifStore.push(
+        approve ? 'success' : 'info',
+        'schedule',
+        approve ? '调班申请已批准' : '调班申请已驳回',
+        `${driver?.name || '司机'} 的 ${route?.routeNumber || ''} ${task.departureTime} 班次调班申请已${approve ? '批准，请重新排班。' : '驳回，请按原计划执行。'}`,
+        { targetId: taskId }
+      )
     }
   }
 
@@ -186,6 +227,12 @@ export const useBusStore = defineStore('bus', () => {
     }
     workOrders.value.push(item)
     saveData()
+
+    const notifStore = useNotificationStore()
+    notifStore.push('warning', 'system', `维修工单已创建 - ${data.targetName}`,
+      `工单已派发给 ${data.assignedTeam}，优先级: ${data.priority}`,
+      { targetId: item.id, targetName: data.targetName })
+
     return item
   }
 
@@ -201,17 +248,43 @@ export const useBusStore = defineStore('bus', () => {
   }
 
   function simulateBusUpdate() {
+    const notifStore = useNotificationStore()
+    const newlyDelayedBusIds: string[] = []
+
     buses.value.forEach(bus => {
       if (bus.status === 'running') {
-        bus.delayMinutes = Math.floor((Math.random() - 0.3) * 12)
+        const prevDelay = bus.delayMinutes || 0
+        bus.delayMinutes = Math.floor((Math.random() - 0.25) * 14)
         bus.currentRange = Math.max(0, bus.currentRange - Math.floor(Math.random() * 3))
-        bus.batteryLevel = Math.floor((bus.currentRange / bus.maxRange) * 100)
+        bus.batteryLevel = Math.max(0, Math.min(100, Math.floor((bus.currentRange / bus.maxRange) * 100)))
         if (bus.currentLatitude && bus.currentLongitude) {
           bus.currentLatitude += (Math.random() - 0.5) * 0.002
           bus.currentLongitude += (Math.random() - 0.5) * 0.002
         }
+        const route = routes.value.find(r => r.id === bus.routeId)
+        if (prevDelay <= 5 && (bus.delayMinutes || 0) > 5) {
+          newlyDelayedBusIds.push(bus.id)
+          const routeTasks = schedules.value.filter(t => t.routeId === bus.routeId && t.status !== 'completed')
+          if (routeTasks.length > 0 && route) {
+            const adjusted = adjustScheduleForDelay(route, routeTasks, bus.delayMinutes || 0)
+            adjusted.forEach(t => {
+              const idx = schedules.value.findIndex(s => s.id === t.id)
+              if (idx !== -1) {
+                schedules.value[idx] = t
+              }
+            })
+          }
+          notifStore.push(
+            'warning',
+            'bus_delay',
+            `公交晚点预警 - ${bus.plateNumber}`,
+            `${route?.routeNumber || ''} ${bus.plateNumber} 晚点 ${bus.delayMinutes} 分钟，已自动调整后续 ${routeTasks.length} 个班次的发车间隔并推送调度指令到司机终端。`,
+            { targetId: bus.id, targetName: bus.plateNumber }
+          )
+        }
       }
     })
+
     saveData()
   }
 
@@ -225,6 +298,8 @@ export const useBusStore = defineStore('bus', () => {
   })
 
   const pendingOrders = computed(() => workOrders.value.filter(w => w.status === 'open' || w.status === 'in_progress'))
+
+  const pendingApprovals = computed(() => schedules.value.filter(s => s.status === 'adjustment_requested'))
 
   return {
     routes,
@@ -253,6 +328,7 @@ export const useBusStore = defineStore('bus', () => {
     runningBuses,
     delayedBuses,
     onTimeRate,
-    pendingOrders
+    pendingOrders,
+    pendingApprovals
   }
 })

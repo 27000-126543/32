@@ -6,11 +6,14 @@
 import { onMounted } from 'vue'
 import { useIntersectionStore } from '@/stores/intersection'
 import { useBusStore } from '@/stores/bus'
+import { useNotificationStore } from '@/stores/notification'
 
 const intersectionStore = useIntersectionStore()
 const busStore = useBusStore()
+const notificationStore = useNotificationStore()
 
 onMounted(async () => {
+  await notificationStore.loadData()
   await intersectionStore.loadData()
   await busStore.loadData()
 
